@@ -1,6 +1,7 @@
 package com.kafkasl.phonewhisper
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -24,6 +25,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ProgressBar
@@ -46,6 +48,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val TAP_THRESHOLD_DP = 10
         private const val RING_DP = 128
         private const val FEEDBACK_OFFSET_DP = 64
+        private const val OVERLAY_REFRESH_DELAY_MS = 120L
+        private const val OVERLAY_WATCHDOG_DELAY_MS = 350L
 
         private const val COLOR_IDLE = 0xDD1C1C1E.toInt()
         private const val COLOR_RECORDING = 0xDDEF4444.toInt()
@@ -72,6 +76,13 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var activeTraceId: String = ""
     private var recordingStartedAtMs: Long = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private val refreshOverlayVisibility = Runnable { updateOverlayVisibility() }
+    private val pollOverlayVisibility = object : Runnable {
+        override fun run() {
+            updateOverlayVisibility()
+            handler.postDelayed(this, OVERLAY_WATCHDOG_DELAY_MS)
+        }
+    }
     private val hideFeedback = Runnable {
         feedbackView?.animate()?.alpha(0f)?.setDuration(180)?.withEndAction {
             feedbackView?.visibility = View.GONE
@@ -96,16 +107,23 @@ class WhisperAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         instance = this
         registerScreenReceiver()
-        showOverlay()
+        enableInteractiveWindowEvents()
+        handler.removeCallbacks(pollOverlayVisibility)
+        handler.post(pollOverlayVisibility)
+        scheduleOverlayVisibilityRefresh(0)
         // Try to load local model in background
         thread { initLocalModel() }
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        scheduleOverlayVisibilityRefresh()
+    }
     override fun onInterrupt() {}
 
     override fun onDestroy() {
         instance = null
+        handler.removeCallbacks(refreshOverlayVisibility)
+        handler.removeCallbacks(pollOverlayVisibility)
         unregisterScreenReceiver()
         cancelRecording("service_destroy")
         removeOverlay()
@@ -136,7 +154,56 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     // --- Overlay ---
 
+    private fun enableInteractiveWindowEvents() {
+        val info = serviceInfo
+        info.eventTypes = AccessibilityEvent.TYPE_VIEW_FOCUSED or
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        info.flags = info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        serviceInfo = info
+    }
+
+    private fun scheduleOverlayVisibilityRefresh(delayMs: Long = OVERLAY_REFRESH_DELAY_MS) {
+        handler.removeCallbacks(refreshOverlayVisibility)
+        handler.postDelayed(refreshOverlayVisibility, delayMs)
+    }
+
+    private fun updateOverlayVisibility() {
+        val keyboardVisible = isInputMethodVisible()
+        val homeVisible = isHomeScreenForeground()
+        val shouldShow = state != State.IDLE || (keyboardVisible && !homeVisible)
+        if (shouldShow) showOverlay() else removeOverlay()
+    }
+
+    private fun isInputMethodVisible(): Boolean =
+        windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+
+    private fun isHomeScreenForeground(): Boolean =
+        windows
+            ?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isActive || it.isFocused) }
+            ?.any { window ->
+                if (isHomeWindowTitle(window.title?.toString().orEmpty())) return@any true
+
+                val root = window.root ?: return@any false
+                try {
+                    isHomePackage(root.packageName?.toString().orEmpty())
+                } finally {
+                    root.recycle()
+                }
+            } == true
+
+    private fun isHomeWindowTitle(title: String): Boolean =
+        title == "Home" || title == "Главный экран"
+
+    private fun isHomePackage(packageName: String): Boolean {
+        val normalized = packageName.lowercase()
+        return normalized.contains("launcher")
+    }
+
     private fun showOverlay() {
+        if (overlayView != null) return
+
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val buttonSize = (BTN_DP * dp).toInt()
         val ringSize = (RING_DP * dp).toInt()
@@ -449,6 +516,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         audioRecord!!.startRecording()
         recordingStartedAtMs = SystemClock.elapsedRealtime()
         state = State.RECORDING
+        scheduleOverlayVisibilityRefresh(0)
         applyVisualState()
         trace(traceId, "record_started")
 
@@ -469,6 +537,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val recordDurationMs = if (recordingStartedAtMs > 0) SystemClock.elapsedRealtime() - recordingStartedAtMs else 0L
         trace(traceId, "record_stop_requested", "recordDurationMs=$recordDurationMs")
         state = State.TRANSCRIBING
+        scheduleOverlayVisibilityRefresh(0)
         stopPulse()
         applyVisualState()
 
@@ -568,8 +637,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         recordingStartedAtMs = 0L
         stopPulse()
         clearRetry()
-        removeOverlay()
-        showOverlay()
+        scheduleOverlayVisibilityRefresh(0)
+        applyVisualState()
     }
 
     private fun handleTranscriptionResult(text: String?, traceId: String = activeTraceId) {
@@ -578,6 +647,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             handler.post {
                 toast("No speech detected")
                 state = State.IDLE
+                scheduleOverlayVisibilityRefresh(0)
                 applyVisualState()
             }
             return
@@ -594,6 +664,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                     trace(traceId, "postprocess_skipped", "missing_api_key")
                     injectText(text, traceId = traceId)
                     state = State.IDLE
+                    scheduleOverlayVisibilityRefresh(0)
                     applyVisualState()
                 }
                 return
@@ -612,6 +683,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                         injectText(text, feedback = "Cleanup failed - raw text used", feedbackDurationMs = 3000, traceId = traceId)
                     }
                     state = State.IDLE
+                    scheduleOverlayVisibilityRefresh(0)
                     applyVisualState()
                 }
             }
@@ -619,6 +691,7 @@ class WhisperAccessibilityService : AccessibilityService() {
             handler.post {
                 injectText(text, traceId = traceId)
                 state = State.IDLE
+                scheduleOverlayVisibilityRefresh(0)
                 applyVisualState()
             }
         }
@@ -627,6 +700,7 @@ class WhisperAccessibilityService : AccessibilityService() {
     private fun reset(msg: String) {
         toast(msg)
         state = State.IDLE
+        scheduleOverlayVisibilityRefresh(0)
         applyVisualState()
     }
 
@@ -634,6 +708,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         retryPcm = pcm
         retryReason = message
         state = State.RETRY_READY
+        scheduleOverlayVisibilityRefresh(0)
         applyVisualState()
         showFeedback("$message. Tap retry", 3500)
         trace(traceId, "retry_ready", "pcmBytes=${pcm.size} reason=$message")
@@ -649,6 +724,7 @@ class WhisperAccessibilityService : AccessibilityService() {
         val traceId = newTraceId()
         activeTraceId = traceId
         state = State.TRANSCRIBING
+        scheduleOverlayVisibilityRefresh(0)
         applyVisualState()
         showFeedback("Retrying...", 1200)
         trace(traceId, "retry_start", "pcmBytes=${pcm.size} previousReason=${retryReason.orEmpty()}")
