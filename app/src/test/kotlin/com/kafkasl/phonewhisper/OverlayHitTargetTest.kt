@@ -74,6 +74,37 @@ class OverlayHitTargetTest {
         assertEquals(952, visual.x)
     }
 
+    @Test fun `drag release keeps arbitrary dropped coordinates instead of snapping to edge`() {
+        val visual = OverlayWindowLayout.dragReleaseVisualOrigin(
+            proposedX = 321,
+            proposedY = 654,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            visualSize = 128
+        )
+
+        assertEquals(321, visual.x)
+        assertEquals(654, visual.y)
+    }
+
+    @Test fun `drag release clamps active touch target close to screen edges`() {
+        val visual = OverlayWindowLayout.clampVisualOrigin(
+            proposedX = 1100,
+            proposedY = 2450,
+            screenWidth = 1080,
+            screenHeight = 2400,
+            visualSize = 128,
+            touchSpecs = listOf(
+                OverlayWindowLayout.TouchSpec(centerOffsetX = 0, size = 60)
+            )
+        )
+
+        val touch = OverlayWindowLayout.touchRect(visual.x, visual.y, 128, 60, 0)
+        assertRectFullyInside(touch, screenWidth = 1080, screenHeight = 2400)
+        assertEquals(986, visual.x)
+        assertEquals(2306, visual.y)
+    }
+
     @Test fun `left edge retry clamp keeps retry and cancel touch windows onscreen`() {
         val visual = OverlayWindowLayout.clampVisualOrigin(
             proposedX = 8,
@@ -94,7 +125,7 @@ class OverlayHitTargetTest {
         assertEquals(8, visual.x)
     }
 
-    @Test fun `vertical clamp keeps enlarged recording target onscreen`() {
+    @Test fun `vertical clamp keeps enlarged recording target onscreen near top edge`() {
         val visual = OverlayWindowLayout.clampVisualOrigin(
             proposedX = 500,
             proposedY = -100,
@@ -111,7 +142,7 @@ class OverlayHitTargetTest {
         assertEquals(-11, visual.y)
     }
 
-    @Test fun `vertical clamp keeps bottom edge touch target onscreen`() {
+    @Test fun `vertical clamp keeps enlarged recording target onscreen near bottom edge`() {
         val visual = OverlayWindowLayout.clampVisualOrigin(
             proposedX = 500,
             proposedY = 2380,

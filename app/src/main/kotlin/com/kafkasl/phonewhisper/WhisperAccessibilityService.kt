@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.ColorStateList
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -55,6 +56,8 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val FEEDBACK_OFFSET_DP = 64
         private const val OVERLAY_REFRESH_DELAY_MS = 120L
         private const val OVERLAY_WATCHDOG_DELAY_MS = 350L
+        private const val PREF_OVERLAY_VISUAL_X = "overlay_visual_x"
+        private const val PREF_OVERLAY_VISUAL_Y = "overlay_visual_y"
 
         private const val COLOR_IDLE = 0xDD1C1C1E.toInt()
         private const val COLOR_RECORDING = 0xDDEF4444.toInt()
@@ -119,8 +122,10 @@ class WhisperAccessibilityService : AccessibilityService() {
     private var localTranscriber: LocalTranscriber? = null
 
     private val dp get() = resources.displayMetrics.density
-    private val screenW get() = resources.displayMetrics.widthPixels
-    private val screenH get() = resources.displayMetrics.heightPixels
+    private val screenBounds: Rect
+        get() = (getSystemService(WINDOW_SERVICE) as WindowManager).currentWindowMetrics.bounds
+    private val screenW get() = screenBounds.width()
+    private val screenH get() = screenBounds.height()
 
     override fun onServiceConnected() {
         instance = this
@@ -273,10 +278,12 @@ class WhisperAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
-        ).apply {
+        ).configureOverlayWindowLayout().apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - ringSize - margin + edgeOffset
-            y = screenH / 2 - ringSize / 2
+            setTitle("Phone Whisper visual overlay")
+            val savedOrigin = savedOverlayVisualOrigin()
+            x = savedOrigin?.x ?: (screenW - ringSize - margin + edgeOffset)
+            y = savedOrigin?.y ?: (screenH / 2 - ringSize / 2)
         }
         clampVisualParamsForState(params)
 
@@ -304,8 +311,9 @@ class WhisperAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
-        ).apply {
+        ).configureOverlayWindowLayout().apply {
             gravity = Gravity.TOP or Gravity.START
+            setTitle("Phone Whisper feedback")
         }
         positionFeedback(feedbackParams, params)
 
@@ -358,9 +366,6 @@ class WhisperAccessibilityService : AccessibilityService() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val params = layoutParams ?: return false
         val visualSize = (RING_DP * dp).toInt()
-        val buttonSize = (BTN_DP * dp).toInt()
-        val margin = (MARGIN_DP * dp).toInt()
-        val edgeOffset = (visualSize - buttonSize) / 2
 
         when (ev.action) {
             MotionEvent.ACTION_DOWN -> {
@@ -391,10 +396,9 @@ class WhisperAccessibilityService : AccessibilityService() {
                         TouchTarget.NONE -> {}
                     }
                 } else {
-                    params.x = if (params.x + visualSize / 2 > screenW / 2)
-                        screenW - visualSize - margin + edgeOffset else margin
                     clampVisualParamsForState(params)
                     updateOverlayWindowLayouts(wm)
+                    saveOverlayVisualOrigin(params)
                 }
                 activeTouchTarget = TouchTarget.NONE
                 return true
@@ -484,6 +488,22 @@ class WhisperAccessibilityService : AccessibilityService() {
         params.y = clamped.y
     }
 
+    private fun savedOverlayVisualOrigin(): OverlayWindowLayout.Origin? {
+        val prefs = prefs()
+        if (!prefs.contains(PREF_OVERLAY_VISUAL_X) || !prefs.contains(PREF_OVERLAY_VISUAL_Y)) return null
+        return OverlayWindowLayout.Origin(
+            x = prefs.getInt(PREF_OVERLAY_VISUAL_X, 0),
+            y = prefs.getInt(PREF_OVERLAY_VISUAL_Y, 0)
+        )
+    }
+
+    private fun saveOverlayVisualOrigin(params: WindowManager.LayoutParams) {
+        prefs().edit()
+            .putInt(PREF_OVERLAY_VISUAL_X, params.x)
+            .putInt(PREF_OVERLAY_VISUAL_Y, params.y)
+            .apply()
+    }
+
     private fun activeTouchSpecs(buttonSize: Int, visualSize: Int): List<OverlayWindowLayout.TouchSpec> {
         val retryOffset = (RETRY_BUTTON_OFFSET_DP * dp).toInt()
         val defaultSize = defaultTouchTargetSize(buttonSize, visualSize)
@@ -541,12 +561,24 @@ class WhisperAccessibilityService : AccessibilityService() {
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
-        ).apply {
+        ).configureOverlayWindowLayout().apply {
             gravity = Gravity.TOP or Gravity.START
+            setTitle("Phone Whisper touch target")
             x = rect.x
             y = rect.y
         }
     }
+
+    private fun WindowManager.LayoutParams.configureOverlayWindowLayout(): WindowManager.LayoutParams =
+        apply {
+            flags = flags or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            setFitInsetsTypes(0)
+            setFitInsetsSides(0)
+        }
 
     private fun copyTouchRect(
         target: WindowManager.LayoutParams,
@@ -1301,6 +1333,21 @@ internal object OverlayWindowLayout {
             y = proposedY.coerceBetween(minY, maxY)
         )
     }
+
+    fun dragReleaseVisualOrigin(
+        proposedX: Int,
+        proposedY: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        visualSize: Int
+    ): Origin = clampVisualOrigin(
+        proposedX = proposedX,
+        proposedY = proposedY,
+        screenWidth = screenWidth,
+        screenHeight = screenHeight,
+        visualSize = visualSize,
+        touchSpecs = emptyList()
+    )
 
     fun isPrimaryTouchable(isTranscribing: Boolean): Boolean = !isTranscribing
 
