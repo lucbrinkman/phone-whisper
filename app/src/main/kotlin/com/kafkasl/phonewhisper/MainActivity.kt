@@ -27,8 +27,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusSubtitle: TextView
     private lateinit var audioRowSub: TextView
     private lateinit var accRowSub: TextView
+    private lateinit var providerRow: LinearLayout
+    private lateinit var providerRowSub: TextView
+    private lateinit var keyRow: LinearLayout
     private lateinit var keyRowSub: TextView
+    private lateinit var endpointRow: LinearLayout
     private lateinit var endpointRowSub: TextView
+    private lateinit var elevenLabsKeyRow: LinearLayout
+    private lateinit var elevenLabsKeyRowSub: TextView
+    private lateinit var elevenLabsLanguageRow: LinearLayout
+    private lateinit var elevenLabsLanguageRowSub: TextView
+    private lateinit var elevenLabsNoVerbatimRow: LinearLayout
+    private lateinit var elevenLabsNoVerbatimSwitch: MaterialSwitch
     private lateinit var promptRowSub: TextView
     private lateinit var promptRow: LinearLayout
     private lateinit var modelContainer: LinearLayout
@@ -92,7 +102,7 @@ class MainActivity : AppCompatActivity() {
             isChecked = isCloud
             isClickable = false
         }
-        val cloudRow = settingsRow("Use cloud transcription", "OpenAI or custom compatible API", cloudSwitch) {
+        val cloudRow = settingsRow("Use cloud transcription", "OpenAI-compatible or ElevenLabs", cloudSwitch) {
             val newCloud = !cloudSwitch.isChecked
             prefs().edit().putBoolean("use_local", !newCloud).apply()
             cloudSwitch.isChecked = newCloud
@@ -134,14 +144,42 @@ class MainActivity : AppCompatActivity() {
 
         // --- Settings Section ---
         root.addView(sectionHeader("Settings"))
+
+        providerRow = settingsRow("Cloud transcription provider", "OpenAI-compatible") { promptTranscriptionProvider() }
+        providerRowSub = providerRow.findViewWithTag("subtitle")
+        root.addView(providerRow)
         
-        val keyRow = settingsRow("API key / bearer token", "Tap to set") { promptApiKey() }
+        keyRow = settingsRow("OpenAI API key / bearer token", "Tap to set") { promptApiKey() }
         keyRowSub = keyRow.findViewWithTag("subtitle")
         root.addView(keyRow)
 
-        val endpointRow = settingsRow("Transcription API URL", "Official OpenAI") { promptTranscriptionBaseUrl() }
+        endpointRow = settingsRow("OpenAI-compatible API URL", "Official OpenAI") { promptTranscriptionBaseUrl() }
         endpointRowSub = endpointRow.findViewWithTag("subtitle")
         root.addView(endpointRow)
+
+        elevenLabsKeyRow = settingsRow("ElevenLabs API key", "Tap to set") { promptElevenLabsKey() }
+        elevenLabsKeyRowSub = elevenLabsKeyRow.findViewWithTag("subtitle")
+        root.addView(elevenLabsKeyRow)
+
+        elevenLabsLanguageRow = settingsRow("ElevenLabs language", "Auto-detect") { promptElevenLabsLanguage() }
+        elevenLabsLanguageRowSub = elevenLabsLanguageRow.findViewWithTag("subtitle")
+        root.addView(elevenLabsLanguageRow)
+
+        elevenLabsNoVerbatimSwitch = MaterialSwitch(this).apply {
+            isChecked = prefs().getBoolean("elevenlabs_no_verbatim", true)
+            isClickable = false
+        }
+        elevenLabsNoVerbatimRow = settingsRow(
+            "ElevenLabs no-verbatim",
+            "Remove filler words and speech disfluencies",
+            elevenLabsNoVerbatimSwitch
+        ) {
+            val newVal = !elevenLabsNoVerbatimSwitch.isChecked
+            prefs().edit().putBoolean("elevenlabs_no_verbatim", newVal).apply()
+            elevenLabsNoVerbatimSwitch.isChecked = newVal
+            refresh()
+        }
+        root.addView(elevenLabsNoVerbatimRow)
 
         val copyToClipboard = prefs().getBoolean("copy_transcript_to_clipboard", false)
         val copySwitch = MaterialSwitch(this).apply {
@@ -330,7 +368,9 @@ class MainActivity : AppCompatActivity() {
         val acc = WhisperAccessibilityService.instance != null
         val useLocal = prefs().getBoolean("use_local", true)
         val usePostProcessing = prefs().getBoolean("use_post_processing", false)
+        val provider = transcriptionProvider()
         val hasKey = !prefs().getString("api_key", "").isNullOrBlank()
+        val hasElevenLabsKey = !prefs().getString("elevenlabs_api_key", "").isNullOrBlank()
         val useCustomTranscriptionEndpoint = transcriptionBaseUrl().isNotBlank()
         val hasModel = LocalTranscriber.availableModels(this).isNotEmpty()
 
@@ -338,8 +378,16 @@ class MainActivity : AppCompatActivity() {
         accRowSub.text = if (acc) "Enabled" else "Tap to enable in settings"
 
         modelContainer.visibility = if (useLocal) View.VISIBLE else View.GONE
+        providerRow.visibility = if (useLocal) View.GONE else View.VISIBLE
         promptContainer.visibility = if (usePostProcessing) View.VISIBLE else View.GONE
         promptRow.visibility = if (usePostProcessing) View.VISIBLE else View.GONE
+        keyRow.visibility = if ((!useLocal && provider == TranscriberClient.Provider.OPENAI_COMPATIBLE) || usePostProcessing) View.VISIBLE else View.GONE
+        endpointRow.visibility = if (!useLocal && provider == TranscriberClient.Provider.OPENAI_COMPATIBLE) View.VISIBLE else View.GONE
+        elevenLabsKeyRow.visibility = if (!useLocal && provider == TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2) View.VISIBLE else View.GONE
+        elevenLabsLanguageRow.visibility = if (!useLocal && provider == TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2) View.VISIBLE else View.GONE
+        elevenLabsNoVerbatimRow.visibility = if (!useLocal && provider == TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2) View.VISIBLE else View.GONE
+
+        providerRowSub.text = providerLabel(provider)
 
         val apiKey = prefs().getString("api_key", "") ?: ""
         keyRowSub.text = if (apiKey.isBlank()) "Tap to set"
@@ -347,6 +395,12 @@ class MainActivity : AppCompatActivity() {
                          else "***"
 
         endpointRowSub.text = transcriptionBaseUrl().ifBlank { "Official OpenAI" }
+        val elevenLabsApiKey = prefs().getString("elevenlabs_api_key", "") ?: ""
+        elevenLabsKeyRowSub.text = if (elevenLabsApiKey.isBlank()) "Tap to set"
+                                   else if (elevenLabsApiKey.length > 7) "...${elevenLabsApiKey.takeLast(4)}"
+                                   else "***"
+        elevenLabsLanguageRowSub.text = prefs().getString("elevenlabs_language_code", "")?.ifBlank { "Auto-detect" } ?: "Auto-detect"
+        elevenLabsNoVerbatimSwitch.isChecked = prefs().getBoolean("elevenlabs_no_verbatim", true)
 
         val prompt = currentPrompt()
         promptRowSub.text = prompt
@@ -359,7 +413,10 @@ class MainActivity : AppCompatActivity() {
 
         // Ready logic
         val localReady = useLocal && hasModel
-        val cloudReady = !useLocal && (hasKey || useCustomTranscriptionEndpoint)
+        val cloudReady = !useLocal && when (provider) {
+            TranscriberClient.Provider.OPENAI_COMPATIBLE -> hasKey || useCustomTranscriptionEndpoint
+            TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2 -> hasElevenLabsKey
+        }
         val postReady = !usePostProcessing || hasKey
         val ready = audio && acc && (localReady || cloudReady) && postReady
 
@@ -386,6 +443,24 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun promptTranscriptionProvider() {
+        val providers = arrayOf(
+            TranscriberClient.Provider.OPENAI_COMPATIBLE,
+            TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2
+        )
+        val labels = providers.map(::providerLabel).toTypedArray()
+        val current = providers.indexOf(transcriptionProvider()).coerceAtLeast(0)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Cloud transcription provider")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                prefs().edit().putString("transcription_provider", providers[which].prefValue).apply()
+                dialog.dismiss()
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun promptTranscriptionBaseUrl() {
         val input = EditText(this).apply {
             hint = "https://api.openai.com/v1"
@@ -403,6 +478,44 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("Use default") { _, _ ->
                 prefs().edit().remove("transcription_base_url").apply()
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptElevenLabsKey() {
+        val input = EditText(this).apply {
+            hint = "xi-..."
+            setText(prefs().getString("elevenlabs_api_key", ""))
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("ElevenLabs API Key")
+            .setView(input.apply { setPadding(dp(24), dp(8), dp(24), dp(8)) })
+            .setPositiveButton("Save") { _, _ ->
+                prefs().edit().putString("elevenlabs_api_key", input.text.toString().trim()).apply()
+                refresh()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptElevenLabsLanguage() {
+        val input = EditText(this).apply {
+            hint = "Auto-detect, or e.g. en"
+            setSingleLine(true)
+            setText(prefs().getString("elevenlabs_language_code", ""))
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("ElevenLabs Language")
+            .setMessage("Leave blank for auto-detect, or enter an ISO language code like en.")
+            .setView(input.apply { setPadding(dp(24), dp(8), dp(24), dp(8)) })
+            .setPositiveButton("Save") { _, _ ->
+                prefs().edit().putString("elevenlabs_language_code", input.text.toString().trim()).apply()
+                refresh()
+            }
+            .setNeutralButton("Auto-detect") { _, _ ->
+                prefs().edit().remove("elevenlabs_language_code").apply()
                 refresh()
             }
             .setNegativeButton("Cancel", null)
@@ -490,6 +603,12 @@ class MainActivity : AppCompatActivity() {
     private fun currentPrompt() = prefs().getString("post_processing_prompt", PostProcessor.DEFAULT_PROMPT) ?: PostProcessor.DEFAULT_PROMPT
     private fun customPrompt() = prefs().getString("custom_post_processing_prompt", PostProcessor.DEFAULT_PROMPT) ?: PostProcessor.DEFAULT_PROMPT
     private fun transcriptionBaseUrl() = prefs().getString("transcription_base_url", "") ?: ""
+    private fun transcriptionProvider() =
+        TranscriberClient.Provider.fromPref(prefs().getString("transcription_provider", ""))
+    private fun providerLabel(provider: TranscriberClient.Provider) = when (provider) {
+        TranscriberClient.Provider.OPENAI_COMPATIBLE -> "OpenAI-compatible"
+        TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2 -> "ElevenLabs Scribe v2"
+    }
 
     private fun customPromptSummary(): String {
         val prompt = customPrompt()

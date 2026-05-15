@@ -9,6 +9,24 @@ import org.json.JSONObject
 import java.io.IOException
 
 object TranscriberClient {
+    enum class Provider(val prefValue: String) {
+        OPENAI_COMPATIBLE("openai_compatible"),
+        ELEVENLABS_SCRIBE_V2("elevenlabs_scribe_v2");
+
+        companion object {
+            fun fromPref(value: String?): Provider =
+                entries.firstOrNull { it.prefValue == value } ?: OPENAI_COMPATIBLE
+        }
+    }
+
+    data class Options(
+        val provider: Provider = Provider.OPENAI_COMPATIBLE,
+        val apiKey: String = "",
+        val baseUrl: String = "",
+        val languageCode: String = "",
+        val noVerbatim: Boolean = true
+    )
+
     data class Result(
         val text: String?,
         val error: String?,
@@ -17,6 +35,7 @@ object TranscriberClient {
     )
 
     private const val DEFAULT_BASE_URL = "https://api.openai.com/v1"
+    private const val ELEVENLABS_TRANSCRIPTION_URL = "https://api.elevenlabs.io/v1/speech-to-text"
     private const val TRANSCRIPTIONS_PATH = "/audio/transcriptions"
     private const val TAG = "PhoneWhisper"
 
@@ -54,37 +73,72 @@ object TranscriberClient {
         Result(null, e.message ?: "Parse error")
     }
 
+    fun buildRequest(
+        audioData: ByteArray,
+        options: Options,
+        requestId: String
+    ): Request {
+        val body = when (options.provider) {
+            Provider.OPENAI_COMPATIBLE -> MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("model", "whisper-1")
+                .addFormDataPart("file", "audio.wav", WavWriter.encode(audioData).toRequestBody("audio/wav".toMediaType()))
+                .build()
+
+            Provider.ELEVENLABS_SCRIBE_V2 -> MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("model_id", "scribe_v2")
+                .addFormDataPart("file_format", "pcm_s16le_16")
+                .apply {
+                    val languageCode = options.languageCode.trim()
+                    if (languageCode.isNotBlank()) addFormDataPart("language_code", languageCode)
+                }
+                .addFormDataPart("no_verbatim", options.noVerbatim.toString())
+                .addFormDataPart("file", "audio.pcm", audioData.toRequestBody("application/octet-stream".toMediaType()))
+                .build()
+        }
+
+        val builder = Request.Builder()
+            .url(
+                when (options.provider) {
+                    Provider.OPENAI_COMPATIBLE -> transcriptionUrl(options.baseUrl)
+                    Provider.ELEVENLABS_SCRIBE_V2 -> ELEVENLABS_TRANSCRIPTION_URL
+                }
+            )
+            .tag(String::class.java, requestId)
+            .post(body)
+
+        if (options.apiKey.isNotBlank()) {
+            when (options.provider) {
+                Provider.OPENAI_COMPATIBLE -> builder.header("Authorization", "Bearer ${options.apiKey}")
+                Provider.ELEVENLABS_SCRIBE_V2 -> builder.header("xi-api-key", options.apiKey)
+            }
+        }
+
+        return builder.build()
+    }
+
     fun transcribe(
-        wavData: ByteArray,
-        apiKey: String,
-        baseUrl: String = "",
+        audioData: ByteArray,
+        options: Options,
         requestId: String = "unknown",
         callback: (Result) -> Unit
     ) {
         val startedAt = SystemClock.elapsedRealtime()
-        log(requestId, "client_build_start", "wavBytes=${wavData.size} hasToken=${apiKey.isNotBlank()} baseUrl=${baseUrl.ifBlank { DEFAULT_BASE_URL }}")
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("model", "whisper-1")
-            .addFormDataPart("file", "audio.wav", wavData.toRequestBody("audio/wav".toMediaType()))
-            .build()
+        log(
+            requestId,
+            "client_build_start",
+            "audioBytes=${audioData.size} provider=${options.provider.prefValue} hasToken=${options.apiKey.isNotBlank()}"
+        )
 
-        val requestBuilder = try {
-            Request.Builder()
-                .url(transcriptionUrl(baseUrl))
-                .tag(String::class.java, requestId)
-                .post(body)
+        val request = try {
+            buildRequest(audioData, options, requestId)
         } catch (e: IllegalArgumentException) {
             log(requestId, "client_invalid_url", e.message ?: "invalid")
             callback(Result(null, "Invalid transcription URL: ${e.message}"))
             return
         }
 
-        if (apiKey.isNotBlank()) {
-            requestBuilder.header("Authorization", "Bearer $apiKey")
-        }
-
-        val request = requestBuilder.build()
         log(requestId, "client_enqueue", "url=${request.url}")
 
         client.newCall(request).enqueue(object : Callback {
@@ -104,6 +158,25 @@ object TranscriberClient {
                 }
             }
         })
+    }
+
+    fun transcribe(
+        wavData: ByteArray,
+        apiKey: String,
+        baseUrl: String = "",
+        requestId: String = "unknown",
+        callback: (Result) -> Unit
+    ) {
+        transcribe(
+            audioData = wavData,
+            options = Options(
+                provider = Provider.OPENAI_COMPATIBLE,
+                apiKey = apiKey,
+                baseUrl = baseUrl
+            ),
+            requestId = requestId,
+            callback = callback
+        )
     }
 
     private fun log(requestId: String, stage: String, message: String = "") {

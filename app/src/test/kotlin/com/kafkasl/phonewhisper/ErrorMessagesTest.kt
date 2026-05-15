@@ -31,4 +31,33 @@ class ErrorMessagesTest {
             ErrorMessages.transcription("empty transcript", 200)
         )
     }
+
+    @Test fun `empty transcript is not retryable`() {
+        assertEquals(
+            false,
+            TranscriptionFailurePolicy.isRetryable("empty transcript", 200)
+        )
+    }
+
+    @Test fun `network and server failures are retryable`() {
+        assertEquals(
+            true,
+            TranscriptionFailurePolicy.isRetryable("Unable to resolve host whisper.example", null)
+        )
+        assertEquals(
+            true,
+            TranscriptionFailurePolicy.isRetryable("bad gateway", 502)
+        )
+    }
+
+    @Test fun `rate limit and auth failures are retryable after settings change`() {
+        assertEquals(
+            true,
+            TranscriptionFailurePolicy.isRetryable("rate limit", 429)
+        )
+        assertEquals(
+            true,
+            TranscriptionFailurePolicy.isRetryable("Unauthorized", 401)
+        )
+    }
 }

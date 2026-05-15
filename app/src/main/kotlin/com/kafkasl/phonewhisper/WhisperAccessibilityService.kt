@@ -35,6 +35,7 @@ import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.max
 
 class WhisperAccessibilityService : AccessibilityService() {
 
@@ -46,7 +47,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val PAD_DP = 10
         private const val MARGIN_DP = 8
         private const val TAP_THRESHOLD_DP = 10
+        private const val HIT_TOLERANCE_DP = 8
+        private const val MIN_TOUCH_TARGET_DP = 56
+        private const val RETRY_BUTTON_OFFSET_DP = 34
         private const val RING_DP = 128
+        private const val RECORDING_MAX_SCALE = 2.4f
         private const val FEEDBACK_OFFSET_DP = 64
         private const val OVERLAY_REFRESH_DELAY_MS = 120L
         private const val OVERLAY_WATCHDOG_DELAY_MS = 350L
@@ -55,20 +60,33 @@ class WhisperAccessibilityService : AccessibilityService() {
         private const val COLOR_RECORDING = 0xDDEF4444.toInt()
         private const val COLOR_BUSY = 0xDD6B6B6B.toInt()
         private const val COLOR_RETRY = 0xDDF59E0B.toInt()
+        private const val COLOR_CANCEL = 0xDD3A3A3C.toInt()
         private const val COLOR_FEEDBACK_BG = 0xEE1C1C1E.toInt()
         private const val COLOR_RING = 0xFFE8EAED.toInt()
     }
 
     private enum class State { IDLE, RECORDING, TRANSCRIBING, RETRY_READY }
+    private enum class TouchTarget { NONE, PRIMARY, CANCEL }
 
     private var state = State.IDLE
     private var overlayView: FrameLayout? = null
+    private var primaryTouchView: FrameLayout? = null
+    private var cancelTouchView: FrameLayout? = null
     private var button: ImageView? = null
+    private var cancelButton: ImageView? = null
     private var spinner: ProgressBar? = null
     private var equalizerView: EqualizerView? = null
     private var feedbackView: TextView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+    private var primaryTouchLayoutParams: WindowManager.LayoutParams? = null
+    private var cancelTouchLayoutParams: WindowManager.LayoutParams? = null
     private var feedbackLayoutParams: WindowManager.LayoutParams? = null
+    private var cancelTouchWindowAdded = false
+    private var dragStartVisualX = 0
+    private var dragStartVisualY = 0
+    private var dragStartRawX = 0f
+    private var dragStartRawY = 0f
+    private var activeTouchTarget = TouchTarget.NONE
     private var audioRecord: AudioRecord? = null
     private var pcmStream: ByteArrayOutputStream? = null
     private var retryPcm: ByteArray? = null
@@ -172,7 +190,14 @@ class WhisperAccessibilityService : AccessibilityService() {
     private fun updateOverlayVisibility() {
         val keyboardVisible = isInputMethodVisible()
         val homeVisible = isHomeScreenForeground()
-        val shouldShow = state != State.IDLE || (keyboardVisible && !homeVisible)
+        if (state == State.RETRY_READY && (!keyboardVisible || homeVisible)) {
+            cancelRetry("keyboard_hidden")
+            return
+        }
+
+        val shouldShow = state == State.RECORDING ||
+            state == State.TRANSCRIBING ||
+            (keyboardVisible && !homeVisible)
         if (shouldShow) showOverlay() else removeOverlay()
     }
 
@@ -228,8 +253,17 @@ class WhisperAccessibilityService : AccessibilityService() {
             background = circle(COLOR_IDLE)
         }
 
+        val cancel = ImageView(this).apply {
+            setImageResource(R.drawable.ic_close)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(pad, pad, pad, pad)
+            background = circle(COLOR_CANCEL)
+            visibility = View.GONE
+        }
+
         val overlay = FrameLayout(this).apply {
             addView(img, FrameLayout.LayoutParams(buttonSize, buttonSize, Gravity.CENTER))
+            addView(cancel, FrameLayout.LayoutParams(buttonSize, buttonSize, Gravity.CENTER))
             addView(equalizer, FrameLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt(), Gravity.CENTER))
             addView(busySpinner, FrameLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt(), Gravity.CENTER))
         }
@@ -237,52 +271,23 @@ class WhisperAccessibilityService : AccessibilityService() {
         val params = WindowManager.LayoutParams(
             ringSize, ringSize,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = screenW - ringSize - margin + edgeOffset
             y = screenH / 2 - ringSize / 2
         }
+        clampVisualParamsForState(params)
 
-        var startX = 0; var startY = 0
-        var touchX = 0f; var touchY = 0f
-
-        overlay.setOnTouchListener { v, ev ->
-            when (ev.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = params.x; startY = params.y
-                    touchX = ev.rawX; touchY = ev.rawY
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    params.x = startX + (ev.rawX - touchX).toInt()
-                    params.y = startY + (ev.rawY - touchY).toInt()
-                    wm.updateViewLayout(v, params)
-                    feedbackLayoutParams?.let {
-                        positionFeedback(it, params)
-                        wm.updateViewLayout(feedbackView, it)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val moved = abs(ev.rawX - touchX) + abs(ev.rawY - touchY)
-                    if (moved < TAP_THRESHOLD_DP * dp) {
-                        onTap()
-                    } else {
-                        params.x = if (params.x + ringSize / 2 > screenW / 2)
-                            screenW - ringSize - margin + edgeOffset else margin
-                        wm.updateViewLayout(v, params)
-                        feedbackLayoutParams?.let {
-                            positionFeedback(it, params)
-                            wm.updateViewLayout(feedbackView, it)
-                        }
-                    }
-                    true
-                }
-                else -> false
-            }
+        val primaryTouch = FrameLayout(this).apply {
+            setOnTouchListener { _, ev -> handleOverlayTouch(TouchTarget.PRIMARY, ev) }
         }
+        val primaryTouchParams = touchWindowLayoutParams(
+            visualParams = params,
+            size = defaultTouchTargetSize(buttonSize, ringSize),
+            centerOffsetX = 0
+        )
 
         val feedback = TextView(this).apply {
             textSize = 13f
@@ -305,19 +310,28 @@ class WhisperAccessibilityService : AccessibilityService() {
         positionFeedback(feedbackParams, params)
 
         wm.addView(overlay, params)
+        wm.addView(primaryTouch, primaryTouchParams)
         wm.addView(feedback, feedbackParams)
         overlayView = overlay
+        primaryTouchView = primaryTouch
         button = img
+        cancelButton = cancel
         spinner = busySpinner
         equalizerView = equalizer
         feedbackView = feedback
         layoutParams = params
+        primaryTouchLayoutParams = primaryTouchParams
         feedbackLayoutParams = feedbackParams
         applyVisualState()
     }
 
     private fun removeOverlay() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        removeCancelTouchWindow(wm)
+        primaryTouchView?.let {
+            wm.removeView(it)
+            primaryTouchView = null
+        }
         overlayView?.let {
             wm.removeView(it)
             overlayView = null
@@ -327,14 +341,251 @@ class WhisperAccessibilityService : AccessibilityService() {
             feedbackView = null
         }
         button = null
+        cancelButton = null
         spinner = null
         equalizerView = null
         layoutParams = null
+        primaryTouchLayoutParams = null
+        cancelTouchLayoutParams = null
         feedbackLayoutParams = null
         if (state == State.RETRY_READY) {
             clearRetry()
             state = State.IDLE
         }
+    }
+
+    private fun handleOverlayTouch(target: TouchTarget, ev: MotionEvent): Boolean {
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        val params = layoutParams ?: return false
+        val visualSize = (RING_DP * dp).toInt()
+        val buttonSize = (BTN_DP * dp).toInt()
+        val margin = (MARGIN_DP * dp).toInt()
+        val edgeOffset = (visualSize - buttonSize) / 2
+
+        when (ev.action) {
+            MotionEvent.ACTION_DOWN -> {
+                activeTouchTarget = target
+                dragStartVisualX = params.x
+                dragStartVisualY = params.y
+                dragStartRawX = ev.rawX
+                dragStartRawY = ev.rawY
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (activeTouchTarget == TouchTarget.NONE) return false
+
+                params.x = dragStartVisualX + (ev.rawX - dragStartRawX).toInt()
+                params.y = dragStartVisualY + (ev.rawY - dragStartRawY).toInt()
+                updateOverlayWindowLayouts(wm)
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (activeTouchTarget == TouchTarget.NONE) return false
+
+                val handledTarget = activeTouchTarget
+                val moved = abs(ev.rawX - dragStartRawX) + abs(ev.rawY - dragStartRawY)
+                if (moved < TAP_THRESHOLD_DP * dp) {
+                    when (handledTarget) {
+                        TouchTarget.PRIMARY -> onTap()
+                        TouchTarget.CANCEL -> cancelRetry("cancel_button")
+                        TouchTarget.NONE -> {}
+                    }
+                } else {
+                    params.x = if (params.x + visualSize / 2 > screenW / 2)
+                        screenW - visualSize - margin + edgeOffset else margin
+                    clampVisualParamsForState(params)
+                    updateOverlayWindowLayouts(wm)
+                }
+                activeTouchTarget = TouchTarget.NONE
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                clampVisualParamsForState(params)
+                updateOverlayWindowLayouts(wm)
+                activeTouchTarget = TouchTarget.NONE
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun updateOverlayWindowLayouts(wm: WindowManager) {
+        val visualParams = layoutParams ?: return
+        clampVisualParamsForState(visualParams)
+        overlayView?.let { wm.updateViewLayout(it, visualParams) }
+        updateTouchWindowLayouts(wm)
+        feedbackLayoutParams?.let { feedbackParams ->
+            positionFeedback(feedbackParams, visualParams)
+            feedbackView?.let { wm.updateViewLayout(it, feedbackParams) }
+        }
+    }
+
+    private fun updateTouchWindowLayouts(wm: WindowManager = getSystemService(WINDOW_SERVICE) as WindowManager) {
+        val visualParams = layoutParams ?: return
+        val visualSize = (RING_DP * dp).toInt()
+        val buttonSize = (BTN_DP * dp).toInt()
+        val retryOffset = if (state == State.RETRY_READY) (RETRY_BUTTON_OFFSET_DP * dp).toInt() else 0
+        val primarySize = primaryTouchTargetSize(buttonSize, visualSize)
+        val primaryTouchable = OverlayWindowLayout.isPrimaryTouchable(state == State.TRANSCRIBING)
+
+        val beforeClampX = visualParams.x
+        val beforeClampY = visualParams.y
+        clampVisualParamsForState(visualParams)
+        if (visualParams.x != beforeClampX || visualParams.y != beforeClampY) {
+            overlayView?.let { wm.updateViewLayout(it, visualParams) }
+            feedbackLayoutParams?.let { feedbackParams ->
+                positionFeedback(feedbackParams, visualParams)
+                feedbackView?.let { wm.updateViewLayout(it, feedbackParams) }
+            }
+        }
+
+        primaryTouchLayoutParams?.let { params ->
+            copyTouchRect(
+                target = params,
+                rect = OverlayWindowLayout.touchRect(visualParams.x, visualParams.y, visualSize, primarySize, retryOffset),
+                touchable = primaryTouchable
+            )
+            primaryTouchView?.let { wm.updateViewLayout(it, params) }
+        }
+
+        if (state == State.RETRY_READY) {
+            ensureCancelTouchWindow(wm)
+            cancelTouchLayoutParams?.let { params ->
+                copyTouchRect(
+                    target = params,
+                    rect = OverlayWindowLayout.touchRect(
+                        visualParams.x,
+                        visualParams.y,
+                        visualSize,
+                        defaultTouchTargetSize(buttonSize, visualSize),
+                        -retryOffset
+                    ),
+                    touchable = true
+                )
+                cancelTouchView?.let { wm.updateViewLayout(it, params) }
+            }
+        } else {
+            removeCancelTouchWindow(wm)
+        }
+    }
+
+    private fun clampVisualParamsForState(params: WindowManager.LayoutParams) {
+        val visualSize = (RING_DP * dp).toInt()
+        val buttonSize = (BTN_DP * dp).toInt()
+        val clamped = OverlayWindowLayout.clampVisualOrigin(
+            proposedX = params.x,
+            proposedY = params.y,
+            screenWidth = screenW,
+            screenHeight = screenH,
+            visualSize = visualSize,
+            touchSpecs = activeTouchSpecs(buttonSize, visualSize)
+        )
+        params.x = clamped.x
+        params.y = clamped.y
+    }
+
+    private fun activeTouchSpecs(buttonSize: Int, visualSize: Int): List<OverlayWindowLayout.TouchSpec> {
+        val retryOffset = (RETRY_BUTTON_OFFSET_DP * dp).toInt()
+        val defaultSize = defaultTouchTargetSize(buttonSize, visualSize)
+        return when (state) {
+            State.RETRY_READY -> listOf(
+                OverlayWindowLayout.TouchSpec(centerOffsetX = retryOffset, size = defaultSize),
+                OverlayWindowLayout.TouchSpec(centerOffsetX = -retryOffset, size = defaultSize)
+            )
+            State.TRANSCRIBING -> emptyList()
+            else -> listOf(
+                OverlayWindowLayout.TouchSpec(
+                    centerOffsetX = 0,
+                    size = primaryTouchTargetSize(buttonSize, visualSize)
+                )
+            )
+        }
+    }
+
+    private fun ensureCancelTouchWindow(wm: WindowManager) {
+        if (cancelTouchWindowAdded) return
+
+        val visualParams = layoutParams ?: return
+        val visualSize = (RING_DP * dp).toInt()
+        val buttonSize = (BTN_DP * dp).toInt()
+        val retryOffset = (RETRY_BUTTON_OFFSET_DP * dp).toInt()
+        val view = cancelTouchView ?: FrameLayout(this).apply {
+            setOnTouchListener { _, ev -> handleOverlayTouch(TouchTarget.CANCEL, ev) }
+        }.also { cancelTouchView = it }
+        val params = cancelTouchLayoutParams ?: touchWindowLayoutParams(
+            visualParams = visualParams,
+            size = defaultTouchTargetSize(buttonSize, visualSize),
+            centerOffsetX = -retryOffset
+        ).also { cancelTouchLayoutParams = it }
+
+        wm.addView(view, params)
+        cancelTouchWindowAdded = true
+    }
+
+    private fun removeCancelTouchWindow(wm: WindowManager) {
+        if (!cancelTouchWindowAdded) return
+        cancelTouchView?.let { wm.removeView(it) }
+        cancelTouchWindowAdded = false
+    }
+
+    private fun touchWindowLayoutParams(
+        visualParams: WindowManager.LayoutParams,
+        size: Int,
+        centerOffsetX: Int
+    ): WindowManager.LayoutParams {
+        val visualSize = (RING_DP * dp).toInt()
+        val rect = OverlayWindowLayout.touchRect(visualParams.x, visualParams.y, visualSize, size, centerOffsetX)
+        return WindowManager.LayoutParams(
+            rect.size,
+            rect.size,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.x
+            y = rect.y
+        }
+    }
+
+    private fun copyTouchRect(
+        target: WindowManager.LayoutParams,
+        rect: OverlayWindowLayout.Rect,
+        touchable: Boolean
+    ) {
+        target.x = rect.x
+        target.y = rect.y
+        target.width = rect.size
+        target.height = rect.size
+        target.flags = if (touchable) {
+            target.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            target.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+    }
+
+    private fun defaultTouchTargetSize(buttonSize: Int, visualSize: Int): Int =
+        OverlayWindowLayout.touchSize(
+            buttonSize = buttonSize,
+            tolerance = (HIT_TOLERANCE_DP * dp).toInt(),
+            minimumTouchSize = (MIN_TOUCH_TARGET_DP * dp).toInt(),
+            visualButtonSize = buttonSize,
+            maximumTouchSize = visualSize
+        )
+
+    private fun primaryTouchTargetSize(buttonSize: Int, visualSize: Int): Int {
+        val visualButtonSize = if (state == State.RECORDING) {
+            minOf(visualSize, (buttonSize * RECORDING_MAX_SCALE).toInt())
+        } else {
+            buttonSize
+        }
+        return OverlayWindowLayout.touchSize(
+            buttonSize = buttonSize,
+            tolerance = (HIT_TOLERANCE_DP * dp).toInt(),
+            minimumTouchSize = (MIN_TOUCH_TARGET_DP * dp).toInt(),
+            visualButtonSize = visualButtonSize,
+            maximumTouchSize = visualSize
+        )
     }
 
     private fun circle(color: Int) = GradientDrawable().apply {
@@ -355,6 +606,7 @@ class WhisperAccessibilityService : AccessibilityService() {
                 State.TRANSCRIBING -> showBusyVisual()
                 State.RETRY_READY -> showRetryVisual()
             }
+            updateTouchWindowLayouts()
         }
     }
 
@@ -362,8 +614,11 @@ class WhisperAccessibilityService : AccessibilityService() {
         equalizerView?.visibility = View.GONE
         equalizerView?.reset()
         spinner?.visibility = View.GONE
+        cancelButton?.visibility = View.GONE
+        cancelButton?.translationX = 0f
         button?.setImageResource(R.drawable.ic_mic)
         button?.background = circle(COLOR_IDLE)
+        button?.translationX = 0f
         button?.scaleX = 1f
         button?.scaleY = 1f
         button?.alpha = 1f
@@ -371,17 +626,23 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     private fun showRecordingVisual() {
         spinner?.visibility = View.GONE
+        cancelButton?.visibility = View.GONE
+        cancelButton?.translationX = 0f
         equalizerView?.visibility = View.VISIBLE
         button?.setImageDrawable(null)
         button?.background = circle(COLOR_RECORDING)
+        button?.translationX = 0f
         button?.alpha = 1f
     }
 
     private fun showBusyVisual() {
         equalizerView?.visibility = View.GONE
         equalizerView?.reset()
+        cancelButton?.visibility = View.GONE
+        cancelButton?.translationX = 0f
         button?.setImageDrawable(null)
         button?.background = circle(COLOR_BUSY)
+        button?.translationX = 0f
         button?.scaleX = 1f
         button?.scaleY = 1f
         spinner?.visibility = View.VISIBLE
@@ -391,8 +652,14 @@ class WhisperAccessibilityService : AccessibilityService() {
         equalizerView?.visibility = View.GONE
         equalizerView?.reset()
         spinner?.visibility = View.GONE
+        cancelButton?.visibility = View.VISIBLE
+        cancelButton?.translationX = -(RETRY_BUTTON_OFFSET_DP * dp)
+        cancelButton?.scaleX = 1f
+        cancelButton?.scaleY = 1f
+        cancelButton?.alpha = 1f
         button?.setImageResource(R.drawable.ic_retry)
         button?.background = circle(COLOR_RETRY)
+        button?.translationX = RETRY_BUTTON_OFFSET_DP * dp
         button?.scaleX = 1f
         button?.scaleY = 1f
         button?.alpha = 1f
@@ -592,20 +859,38 @@ class WhisperAccessibilityService : AccessibilityService() {
     }
 
     private fun transcribeApi(pcm: ByteArray, traceId: String) {
-        val wavStarted = SystemClock.elapsedRealtime()
-        trace(traceId, "wav_encode_start", "pcmBytes=${pcm.size}")
-        val wav = WavWriter.encode(pcm)
-        trace(traceId, "wav_encode_end", "elapsedMs=${SystemClock.elapsedRealtime() - wavStarted} wavBytes=${wav.size}")
-        val apiKey = prefs().getString("api_key", "") ?: ""
-        val transcriptionBaseUrl = prefs().getString("transcription_base_url", "") ?: ""
-        if (apiKey.isBlank() && transcriptionBaseUrl.isBlank()) {
-            trace(traceId, "api_transcribe_rejected", "missing_api_key_and_url")
+        val provider = TranscriberClient.Provider.fromPref(prefs().getString("transcription_provider", ""))
+        val options = when (provider) {
+            TranscriberClient.Provider.OPENAI_COMPATIBLE -> TranscriberClient.Options(
+                provider = provider,
+                apiKey = prefs().getString("api_key", "") ?: "",
+                baseUrl = prefs().getString("transcription_base_url", "") ?: ""
+            )
+            TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2 -> TranscriberClient.Options(
+                provider = provider,
+                apiKey = prefs().getString("elevenlabs_api_key", "") ?: "",
+                languageCode = prefs().getString("elevenlabs_language_code", "") ?: "",
+                noVerbatim = prefs().getBoolean("elevenlabs_no_verbatim", true)
+            )
+        }
+
+        if (options.provider == TranscriberClient.Provider.OPENAI_COMPATIBLE &&
+            options.apiKey.isBlank() &&
+            options.baseUrl.isBlank()
+        ) {
+            trace(traceId, "api_transcribe_rejected", "provider=${options.provider.prefValue} missing_api_key_and_url")
             reset("Set API key or transcription URL in Phone Whisper app")
             return
         }
 
-        trace(traceId, "api_transcribe_start", "url=${TranscriberClient.transcriptionUrl(transcriptionBaseUrl)} wavBytes=${wav.size} hasToken=${apiKey.isNotBlank()}")
-        TranscriberClient.transcribe(wav, apiKey, transcriptionBaseUrl, traceId) { result ->
+        if (options.provider == TranscriberClient.Provider.ELEVENLABS_SCRIBE_V2 && options.apiKey.isBlank()) {
+            trace(traceId, "api_transcribe_rejected", "provider=${options.provider.prefValue} missing_api_key")
+            reset("Set ElevenLabs API key in Phone Whisper app")
+            return
+        }
+
+        trace(traceId, "api_transcribe_start", "provider=${options.provider.prefValue} pcmBytes=${pcm.size} hasToken=${options.apiKey.isNotBlank()}")
+        TranscriberClient.transcribe(pcm, options, traceId) { result ->
             trace(traceId, "api_transcribe_callback", "status=${result.statusCode} elapsedMs=${result.elapsedMs} hasText=${!result.text.isNullOrBlank()} error=${result.error ?: ""}")
             if (result.text != null && result.text.isNotBlank()) {
                 handleTranscriptionResult(result.text, traceId)
@@ -613,7 +898,11 @@ class WhisperAccessibilityService : AccessibilityService() {
                 handler.post {
                     val message = ErrorMessages.transcription(result.error, result.statusCode)
                     trace(traceId, "api_transcribe_failed_user_message", message)
-                    enterRetry(pcm, message, traceId)
+                    if (TranscriptionFailurePolicy.isRetryable(result.error, result.statusCode)) {
+                        enterRetry(pcm, message, traceId)
+                    } else {
+                        reset(message)
+                    }
                 }
             }
         }
@@ -712,6 +1001,15 @@ class WhisperAccessibilityService : AccessibilityService() {
         applyVisualState()
         showFeedback("$message. Tap retry", 3500)
         trace(traceId, "retry_ready", "pcmBytes=${pcm.size} reason=$message")
+    }
+
+    private fun cancelRetry(reason: String) {
+        if (state != State.RETRY_READY) return
+        trace(activeTraceId.ifBlank { "unknown" }, "retry_cancelled", "reason=$reason")
+        clearRetry()
+        state = State.IDLE
+        scheduleOverlayVisibilityRefresh(0)
+        applyVisualState()
     }
 
     private fun retryLastRecording() {
@@ -942,4 +1240,72 @@ class WhisperAccessibilityService : AccessibilityService() {
 
     private fun prefs() = getSharedPreferences("phonewhisper", MODE_PRIVATE)
     private fun toast(msg: String) { handler.post { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() } }
+}
+
+internal object OverlayWindowLayout {
+    data class Rect(val x: Int, val y: Int, val size: Int)
+    data class Origin(val x: Int, val y: Int)
+    data class TouchSpec(val centerOffsetX: Int, val size: Int)
+
+    fun touchRect(
+        visualX: Int,
+        visualY: Int,
+        visualSize: Int,
+        touchSize: Int,
+        centerOffsetX: Int
+    ): Rect {
+        val centerX = visualX + visualSize / 2 + centerOffsetX
+        val centerY = visualY + visualSize / 2
+        return Rect(
+            x = centerX - touchSize / 2,
+            y = centerY - touchSize / 2,
+            size = touchSize
+        )
+    }
+
+    fun touchSize(
+        buttonSize: Int,
+        tolerance: Int,
+        minimumTouchSize: Int,
+        visualButtonSize: Int,
+        maximumTouchSize: Int
+    ): Int = minOf(
+        maximumTouchSize,
+        max(max(buttonSize + tolerance * 2, minimumTouchSize), visualButtonSize)
+    )
+
+    fun clampVisualOrigin(
+        proposedX: Int,
+        proposedY: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        visualSize: Int,
+        touchSpecs: List<TouchSpec>
+    ): Origin {
+        if (touchSpecs.isEmpty()) return Origin(proposedX, proposedY)
+
+        var minX = Int.MIN_VALUE
+        var maxX = Int.MAX_VALUE
+        var minY = Int.MIN_VALUE
+        var maxY = Int.MAX_VALUE
+
+        touchSpecs.forEach { spec ->
+            minX = max(minX, -visualSize / 2 - spec.centerOffsetX + spec.size / 2)
+            maxX = minOf(maxX, screenWidth - visualSize / 2 - spec.centerOffsetX - spec.size / 2)
+            minY = max(minY, -visualSize / 2 + spec.size / 2)
+            maxY = minOf(maxY, screenHeight - visualSize / 2 - spec.size / 2)
+        }
+
+        return Origin(
+            x = proposedX.coerceBetween(minX, maxX),
+            y = proposedY.coerceBetween(minY, maxY)
+        )
+    }
+
+    fun isPrimaryTouchable(isTranscribing: Boolean): Boolean = !isTranscribing
+
+    private fun Int.coerceBetween(minimum: Int, maximum: Int): Int {
+        if (minimum > maximum) return (minimum + maximum) / 2
+        return coerceIn(minimum, maximum)
+    }
 }
